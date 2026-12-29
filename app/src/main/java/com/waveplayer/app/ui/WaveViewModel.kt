@@ -15,23 +15,28 @@ import coil.request.ImageRequest
 import coil.request.SuccessResult
 import com.waveplayer.app.WavePlayerApp
 import com.waveplayer.app.core.audio.BuiltInEqPresets
-import com.waveplayer.app.core.audio.PlayerController
 import com.waveplayer.app.core.audio.PlaybackUiState
+import com.waveplayer.app.core.audio.PlayerController
+import com.waveplayer.app.core.audio.TrackListenReport
 import com.waveplayer.app.core.database.DownloadedTrackEntity
 import com.waveplayer.app.core.database.EqPresetEntity
 import com.waveplayer.app.core.database.PlaylistEntity
 import com.waveplayer.app.core.database.PlaylistTrackEntity
 import com.waveplayer.app.core.database.TrackStatsEntity
 import com.waveplayer.app.data.recommendations.WaveRecommendationEngine
+import com.waveplayer.app.data.remote.OnlineFeedSection
 import com.waveplayer.app.model.AppPreferences
 import com.waveplayer.app.model.LyricsData
 import com.waveplayer.app.model.Track
+import com.waveplayer.app.model.TrackMetadataNormalizer
 import com.waveplayer.app.model.WaveMood
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -42,9 +47,13 @@ import java.io.FileOutputStream
 import java.util.UUID
 
 data class OnlineUiState(
-    val isNetworkAvailable: Boolean = true,
+    val isNetworkAvailable: Boolean = false,
+    val isOnWifi: Boolean = false,
     val query: String = "",
     val isSearching: Boolean = false,
+    val isLoadingFeed: Boolean = false,
+    val feedSections: List<OnlineFeedSection> = emptyList(),
+    val feedFromCache: Boolean = false,
     val results: List<Track> = emptyList(),
     val downloadingIds: Set<String> = emptySet(),
     val message: String? = null
@@ -53,6 +62,9 @@ data class OnlineUiState(
 class WaveViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as WavePlayerApp
     private val db = app.database
+
+    private var searchJob: Job? = null
+    private var feedJob: Job? = null
 
     val preferences: StateFlow<AppPreferences> = app.preferencesRepository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppPreferences())
@@ -81,14 +93,17 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    // Deduplicate by both ID and normalized metadata fingerprint
     val allTracks: StateFlow<List<Track>> = combine(downloadedTracks, localTracks) { downloaded, local ->
         val seenIds = HashSet<String>()
+        val seenFingerprints = HashSet<String>()
         buildList {
-            for (t in downloaded) {
-                if (seenIds.add(t.id)) add(t)
-            }
-            for (t in local) {
-                if (seenIds.add(t.id)) add(t)
+            for (t in downloaded + local) {
+                if (!seenIds.add(t.id)) continue
+                val fp = TrackMetadataNormalizer.fingerprint(t.title, t.artist, t.durationMs)
+                val hasStrongFp = fp.length > 4 && !fp.startsWith("|") && !fp.endsWith("|0")
+                if (hasStrongFp && !seenFingerprints.add(fp)) continue
+                add(t)
             }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -112,13 +127,13 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
 
     val playerController = PlayerController(
         context = app,
-        onTrackPlayed = { track ->
-            recordPlay(track)
+        onTrackStarted = { track ->
             loadLyricsForTrack(track)
             extractArtworkAccent(track.artworkUri)
+            markTrackStarted(track)
         },
-        onTrackSkipped = { track ->
-            recordSkip(track)
+        onTrackListenReport = { report ->
+            recordListenReport(report)
         }
     )
 
@@ -133,7 +148,12 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
     private val _artworkAccent = MutableStateFlow<Color?>(null)
     val artworkAccent: StateFlow<Color?> = _artworkAccent.asStateFlow()
 
-    private val _onlineState = MutableStateFlow(OnlineUiState())
+    private val _onlineState = MutableStateFlow(
+        OnlineUiState(
+            isNetworkAvailable = app.onlineTrackRepository.isNetworkAvailable(),
+            isOnWifi = app.onlineTrackRepository.isOnWifi()
+        )
+    )
     val onlineState: StateFlow<OnlineUiState> = _onlineState.asStateFlow()
 
     private val _waveMood = MutableStateFlow(WaveMood.MY_WAVE)
@@ -150,7 +170,12 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         playerController.connect()
-        refreshNetworkStatus()
+        viewModelScope.launch {
+            app.onlineTrackRepository.observeNetworkAvailable().collectLatest { available ->
+                val onWifi = app.onlineTrackRepository.isOnWifi()
+                _onlineState.update { it.copy(isNetworkAvailable = available, isOnWifi = onWifi) }
+            }
+        }
     }
 
     fun setHasAudioPermission(granted: Boolean) {
@@ -191,8 +216,8 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
                         } ?: return@runCatching
 
                         val retriever = MediaMetadataRetriever()
-                        var title = displayName.substringBeforeLast('.').ifBlank { "Без названия" }
-                        var artist = ""
+                        var rawTitle = displayName.substringBeforeLast('.').ifBlank { "Без названия" }
+                        var rawArtist = ""
                         var album = "Импорт"
                         var genre = ""
                         var durationMs = 0L
@@ -200,9 +225,9 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
                         runCatching {
                             retriever.setDataSource(outFile.absolutePath)
                             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-                                ?.takeIf { it.isNotBlank() }?.let { title = it }
+                                ?.takeIf { it.isNotBlank() }?.let { rawTitle = it }
                             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                                ?.takeIf { it.isNotBlank() }?.let { artist = it }
+                                ?.takeIf { it.isNotBlank() }?.let { rawArtist = it }
                             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
                                 ?.takeIf { it.isNotBlank() }?.let { album = it }
                             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)
@@ -212,11 +237,12 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         runCatching { retriever.release() }
 
+                        val (cleanArtist, cleanTitle) = TrackMetadataNormalizer.parseArtistAndTitle(rawTitle, rawArtist)
                         db.downloadedTrackDao().insert(
                             DownloadedTrackEntity(
                                 id = id,
-                                title = title,
-                                artist = artist,
+                                title = cleanTitle,
+                                artist = cleanArtist,
                                 album = album,
                                 genre = genre,
                                 durationMs = durationMs,
@@ -253,7 +279,38 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshNetworkStatus() {
         val available = app.onlineTrackRepository.isNetworkAvailable()
-        _onlineState.update { it.copy(isNetworkAvailable = available) }
+        val onWifi = app.onlineTrackRepository.isOnWifi()
+        _onlineState.update { it.copy(isNetworkAvailable = available, isOnWifi = onWifi) }
+    }
+
+    fun loadOnlineFeedIfAllowed(forceRefresh: Boolean = false) {
+        refreshNetworkStatus()
+        val st = _onlineState.value
+        val wifiOnly = preferences.value.wifiOnlyOnlineFeed
+        if (!forceRefresh && wifiOnly && !st.isOnWifi && st.feedSections.isEmpty()) {
+            _onlineState.update { it.copy(message = "Включён режим «Только Wi-Fi» — нажмите обновить, чтобы загрузить каталог") }
+            return
+        }
+        feedJob?.cancel()
+        feedJob = viewModelScope.launch {
+            _onlineState.update { it.copy(isLoadingFeed = true, message = null) }
+            val plIds = playlistEntries.value.map { it.trackId }.toSet()
+            val seeds = WaveRecommendationEngine.topSeedArtists(
+                library = allTracks.value,
+                stats = statsMap.value,
+                playlistTrackIds = plIds,
+                limit = 3
+            )
+            val resp = app.onlineTrackRepository.loadPersonalizedFeed(seeds, forceRefresh = forceRefresh)
+            _onlineState.update {
+                it.copy(
+                    isLoadingFeed = false,
+                    feedSections = resp.sections,
+                    feedFromCache = resp.fromCache,
+                    message = resp.error
+                )
+            }
+        }
     }
 
     fun playTracks(tracks: List<Track>, index: Int) {
@@ -262,11 +319,13 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startWave(mood: WaveMood = _waveMood.value) {
         _waveMood.value = mood
+        val plIds = playlistEntries.value.map { it.trackId }.toSet()
         val result = WaveRecommendationEngine.generate(
             library = allTracks.value,
             stats = statsMap.value,
             seedTrack = playbackState.value.currentTrack,
-            mood = mood
+            mood = mood,
+            playlistTrackIds = plIds
         )
         _waveReasons.value = result.reasons
         if (result.queue.isNotEmpty()) {
@@ -277,34 +336,53 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleFavorite(track: Track) {
         viewModelScope.launch {
             val current = db.trackStatsDao().getById(track.id) ?: TrackStatsEntity(track.id)
+            val safeArtist = if (TrackMetadataNormalizer.isUnknownArtist(track.artist)) "" else track.artist
             db.trackStatsDao().upsert(
                 current.copy(
                     isFavorite = !current.isFavorite,
-                    lastArtist = track.displayArtist,
-                    lastGenre = track.genre
+                    lastArtist = safeArtist.ifBlank { current.lastArtist },
+                    lastGenre = track.genre.ifBlank { current.lastGenre }
                 )
             )
         }
     }
 
-    private fun recordPlay(track: Track) {
+    private fun markTrackStarted(track: Track) {
         viewModelScope.launch {
             val current = db.trackStatsDao().getById(track.id) ?: TrackStatsEntity(track.id)
+            val safeArtist = if (TrackMetadataNormalizer.isUnknownArtist(track.artist)) "" else track.artist
             db.trackStatsDao().upsert(
                 current.copy(
-                    playCount = current.playCount + 1,
                     lastPlayedAt = System.currentTimeMillis(),
-                    lastArtist = track.displayArtist,
-                    lastGenre = track.genre
+                    lastArtist = safeArtist.ifBlank { current.lastArtist },
+                    lastGenre = track.genre.ifBlank { current.lastGenre }
                 )
             )
         }
     }
 
-    private fun recordSkip(track: Track) {
+    private fun recordListenReport(report: TrackListenReport) {
         viewModelScope.launch {
+            val track = report.track
             val current = db.trackStatsDao().getById(track.id) ?: TrackStatsEntity(track.id)
-            db.trackStatsDao().upsert(current.copy(skipCount = current.skipCount + 1))
+            val safeArtist = if (TrackMetadataNormalizer.isUnknownArtist(track.artist)) "" else track.artist
+            val thresholdMs = if (report.durationMs > 0L) minOf(30_000L, (report.durationMs * 0.5f).toLong()) else 20_000L
+            val countedPlay = if (report.listenedMs >= thresholdMs) 1 else 0
+            val countedCompleted = if (report.completed || (report.durationMs > 0L && report.listenedMs >= report.durationMs * 0.8f)) 1 else 0
+            val countedSkip = if (report.explicitSkip) 1 else 0
+
+            db.trackStatsDao().upsert(
+                current.copy(
+                    playCount = current.playCount + countedPlay,
+                    skipCount = current.skipCount + countedSkip,
+                    explicitSkips = current.explicitSkips + countedSkip,
+                    completedPlays = current.completedPlays + countedCompleted,
+                    totalListenedMs = current.totalListenedMs + report.listenedMs,
+                    lastPlayedAt = System.currentTimeMillis(),
+                    lastArtist = safeArtist.ifBlank { current.lastArtist },
+                    lastGenre = track.genre.ifBlank { current.lastGenre }
+                )
+            )
         }
     }
 
@@ -364,6 +442,10 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
     // Online search & download
     fun updateOnlineQuery(query: String) {
         _onlineState.update { it.copy(query = query) }
+        if (query.isBlank()) {
+            searchJob?.cancel()
+            _onlineState.update { it.copy(results = emptyList(), isSearching = false, message = null) }
+        }
     }
 
     fun searchOnline(query: String = _onlineState.value.query) {
@@ -372,14 +454,15 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
             _onlineState.update { it.copy(message = "Нет подключения к интернету") }
             return
         }
-        viewModelScope.launch {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
             _onlineState.update { it.copy(isSearching = true, message = null) }
-            val results = app.onlineTrackRepository.search(query)
+            val resp = app.onlineTrackRepository.search(query)
             _onlineState.update {
                 it.copy(
                     isSearching = false,
-                    results = results,
-                    message = if (results.isEmpty()) "Ничего не найдено" else null
+                    results = resp.tracks,
+                    message = resp.error ?: if (resp.tracks.isEmpty()) "Ничего не найдено" else null
                 )
             }
         }
@@ -412,10 +495,6 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun clearOnlineMessage() {
-        _onlineState.update { it.copy(message = null) }
-    }
-
     fun removeDownloadedTrack(trackId: String) {
         viewModelScope.launch {
             app.onlineTrackRepository.removeDownloaded(trackId)
@@ -426,9 +505,6 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
     fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
         viewModelScope.launch {
             app.preferencesRepository.update(transform)
-            if (transform !== {}) {
-                // refresh local list if min duration might have changed
-            }
         }
     }
 
@@ -458,12 +534,6 @@ class WaveViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
             updatePreferences { it.copy(eqPresetName = trimmed) }
-        }
-    }
-
-    fun deleteCustomEqPreset(name: String) {
-        viewModelScope.launch {
-            db.eqPresetDao().delete(name)
         }
     }
 

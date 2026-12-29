@@ -32,6 +32,9 @@ class LocalMediaRepository(private val context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 add(MediaStore.Audio.Media.RELATIVE_PATH)
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                add(MediaStore.Audio.Media.GENRE)
+            }
         }.toTypedArray()
 
         val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0 " +
@@ -63,6 +66,11 @@ class LocalMediaRepository(private val context: Context) {
                 } else {
                     -1
                 }
+                val genreCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    cursor.getColumnIndex(MediaStore.Audio.Media.GENRE)
+                } else {
+                    -1
+                }
 
                 val albumArtBase = Uri.parse("content://media/external/audio/albumart")
 
@@ -76,13 +84,18 @@ class LocalMediaRepository(private val context: Context) {
                     }
 
                     val id = cursor.getLong(idCol)
-                    val title = cursor.getString(titleCol).orEmpty().ifBlank { "Без названия" }
-                    val artist = cursor.getString(artistCol).orEmpty().let {
-                        if (it == "<unknown>") "" else it
+                    val rawTitle = cursor.getString(titleCol).orEmpty().ifBlank {
+                        displayName.substringBeforeLast('.').ifBlank { "Без названия" }
                     }
+                    val rawArtist = cursor.getString(artistCol).orEmpty()
+                    val (parsedArtist, parsedTitle) = com.waveplayer.app.model.TrackMetadataNormalizer.parseArtistAndTitle(
+                        rawTitle = rawTitle,
+                        rawArtist = rawArtist
+                    )
                     val album = cursor.getString(albumCol).orEmpty().let {
                         if (it == "<unknown>") "" else it
                     }
+                    val genre = if (genreCol >= 0) cursor.getString(genreCol).orEmpty().trim() else ""
                     val albumId = cursor.getLong(albumIdCol)
                     val durationMs = cursor.getLong(durationCol)
                     val ext = displayName.substringAfterLast('.', "MP3").uppercase()
@@ -94,9 +107,10 @@ class LocalMediaRepository(private val context: Context) {
                     result.add(
                         Track(
                             id = "local_$id",
-                            title = title,
-                            artist = artist,
+                            title = parsedTitle,
+                            artist = parsedArtist,
                             album = album,
+                            genre = genre,
                             durationMs = durationMs,
                             uri = contentUri.toString(),
                             artworkUri = artUri,

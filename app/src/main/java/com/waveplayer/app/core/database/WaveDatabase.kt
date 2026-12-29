@@ -100,7 +100,7 @@ interface EqPresetDao {
         CachedLyricsEntity::class,
         EqPresetEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class WaveDatabase : RoomDatabase() {
@@ -114,13 +114,21 @@ abstract class WaveDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: WaveDatabase? = null
 
+        val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE track_stats ADD COLUMN totalListenedMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE track_stats ADD COLUMN completedPlays INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE track_stats ADD COLUMN explicitSkips INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): WaveDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     WaveDatabase::class.java,
                     "waveplayer.db"
-                ).fallbackToDestructiveMigration().build().also { INSTANCE = it }
+                ).addMigrations(MIGRATION_1_2).build().also { INSTANCE = it }
             }
         }
     }

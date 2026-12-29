@@ -1,7 +1,9 @@
 package com.waveplayer.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -15,21 +17,27 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -63,9 +71,38 @@ private enum class MainDestination(val label: String, val icon: ImageVector) {
 class MainActivity : ComponentActivity() {
     private val viewModel: WaveViewModel by viewModels()
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val type = intent.type.orEmpty()
+        if (type.startsWith("audio/")) {
+            val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (uri != null) {
+                viewModel.importLocalFiles(listOf(uri))
+            }
+        } else if (type.startsWith("text/")) {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty().trim()
+            val urlRegex = Regex("""https?://\S+""")
+            val url = urlRegex.find(sharedText)?.value
+            if (!url.isNullOrBlank()) {
+                viewModel.downloadFromUrl(url, "", "")
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleShareIntent(intent)
 
         setContent {
             val prefs by viewModel.preferences.collectAsStateWithLifecycle()
@@ -132,6 +169,34 @@ class MainActivity : ComponentActivity() {
                         containerColor = MaterialTheme.colorScheme.background,
                         bottomBar = {
                             Column(modifier = Modifier.navigationBarsPadding()) {
+                                playback.errorMessage?.let { err ->
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.errorContainer,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                err,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            IconButton(onClick = { viewModel.playerController.clearError() }) {
+                                                Icon(
+                                                    Icons.Default.Close,
+                                                    contentDescription = "Скрыть",
+                                                    tint = MaterialTheme.colorScheme.onErrorContainer
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                                 playback.currentTrack?.let { current ->
                                     MiniPlayerBar(
                                         track = current,
@@ -153,7 +218,7 @@ class MainActivity : ComponentActivity() {
                                             onClick = {
                                                 currentDest = dest
                                                 if (dest == MainDestination.ONLINE) {
-                                                    viewModel.refreshNetworkStatus()
+                                                    viewModel.loadOnlineFeedIfAllowed(forceRefresh = false)
                                                 }
                                             },
                                             icon = { Icon(dest.icon, contentDescription = dest.label) },
@@ -190,12 +255,10 @@ class MainActivity : ComponentActivity() {
                                         currentDest = MainDestination.ONLINE
                                     },
                                     onOpenOnline = {
-                                        viewModel.refreshNetworkStatus()
                                         currentDest = MainDestination.ONLINE
+                                        viewModel.loadOnlineFeedIfAllowed(forceRefresh = false)
                                     },
-                                    onPlayTracks = { list, idx ->
-                                        viewModel.playTracks(list, idx)
-                                    },
+                                    onPlayTracks = { list, idx -> viewModel.playTracks(list, idx) },
                                     onToggleFavorite = { viewModel.toggleFavorite(it) },
                                     onStartWave = {
                                         viewModel.startWave()
@@ -221,8 +284,8 @@ class MainActivity : ComponentActivity() {
                                     downloadedIds = downloadedTracks.map { it.id }.toSet(),
                                     onQueryChange = { viewModel.updateOnlineQuery(it) },
                                     onSearch = { viewModel.searchOnline() },
-                                    onRetryNetwork = { viewModel.refreshNetworkStatus() },
-                                    onStreamTrack = { tr -> viewModel.playTracks(listOf(tr), 0) },
+                                    onRefreshFeed = { viewModel.loadOnlineFeedIfAllowed(forceRefresh = true) },
+                                    onPlayQueue = { list, idx -> viewModel.playTracks(list, idx) },
                                     onDownloadTrack = { tr -> viewModel.downloadOnlineTrack(tr) },
                                     onDownloadUrl = { url, title, artist -> viewModel.downloadFromUrl(url, title, artist) }
                                 )

@@ -184,6 +184,11 @@ fun CustomizationScreen(
                     onValueChangeFinished = onMinDurationChanged,
                     valueRange = 0f..90f
                 )
+                SwitchRow(
+                    title = "Автообновлять «Онлайн» только по Wi-Fi",
+                    subtitle = "Экономит мобильный трафик (поиск и кнопка обновления работают всегда)",
+                    checked = preferences.wifiOnlyOnlineFeed
+                ) { checked -> onUpdate { it.copy(wifiOnlyOnlineFeed = checked) } }
             }
         }
     }

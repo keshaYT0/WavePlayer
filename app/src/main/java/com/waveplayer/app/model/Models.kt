@@ -99,6 +99,7 @@ data class AppPreferences(
     val blurInactiveLyrics: Boolean = true,
     val lyricsFontSizeSp: Int = 22,
     val minTrackDurationSec: Int = 20,
+    val wifiOnlyOnlineFeed: Boolean = false,
     val eqEnabled: Boolean = false,
     val eqPresetName: String = "Обычный",
     val eqBandsDb: List<Int> = listOf(0, 0, 0, 0, 0),

@@ -43,7 +43,10 @@ data class TrackStatsEntity(
     val skipCount: Int = 0,
     val lastPlayedAt: Long = 0L,
     val lastGenre: String = "",
-    val lastArtist: String = ""
+    val lastArtist: String = "",
+    val totalListenedMs: Long = 0L,
+    val completedPlays: Int = 0,
+    val explicitSkips: Int = 0
 )
 
 @Entity(tableName = "cached_lyrics")

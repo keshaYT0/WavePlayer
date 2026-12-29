@@ -169,12 +169,22 @@ class LyricsRepository(private val cachedLyricsDao: CachedLyricsDao) {
     }
 
     private fun fetchFromLrcLib(track: Track): Pair<String, Boolean>? {
-        val cleanTitle = track.title
+        val (parsedArtist, parsedTitle) = com.waveplayer.app.model.TrackMetadataNormalizer.parseArtistAndTitle(
+            track.title,
+            track.artist
+        )
+        val cleanTitle = parsedTitle
             .replace(Regex("""\((?:feat|ft)\.?.*?\)""", RegexOption.IGNORE_CASE), "")
             .trim()
+        if (cleanTitle.isBlank()) return null
+
         val encodedTrack = URLEncoder.encode(cleanTitle, "UTF-8")
-        val encodedArtist = URLEncoder.encode(track.displayArtist, "UTF-8")
-        val url = "https://lrclib.net/api/search?track_name=$encodedTrack&artist_name=$encodedArtist"
+        val url = if (parsedArtist.isNotBlank() && !com.waveplayer.app.model.TrackMetadataNormalizer.isUnknownArtist(parsedArtist)) {
+            val encodedArtist = URLEncoder.encode(com.waveplayer.app.model.TrackMetadataNormalizer.primaryArtist(parsedArtist), "UTF-8")
+            "https://lrclib.net/api/search?track_name=$encodedTrack&artist_name=$encodedArtist"
+        } else {
+            "https://lrclib.net/api/search?track_name=$encodedTrack"
+        }
 
         val req = Request.Builder()
             .url(url)

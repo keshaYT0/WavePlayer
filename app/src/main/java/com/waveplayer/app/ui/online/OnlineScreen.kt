@@ -15,20 +15,23 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,8 +63,8 @@ fun OnlineScreen(
     downloadedIds: Set<String>,
     onQueryChange: (String) -> Unit,
     onSearch: () -> Unit,
-    onRetryNetwork: () -> Unit,
-    onStreamTrack: (Track) -> Unit,
+    onRefreshFeed: () -> Unit,
+    onPlayQueue: (List<Track>, Int) -> Unit,
     onDownloadTrack: (Track) -> Unit,
     onDownloadUrl: (String, String, String) -> Unit
 ) {
@@ -70,7 +73,9 @@ fun OnlineScreen(
     var directTitle by remember { mutableStateOf("") }
     var directArtist by remember { mutableStateOf("") }
 
-    if (!state.isNetworkAvailable) {
+    val hasAnyContent = state.results.isNotEmpty() || state.feedSections.isNotEmpty()
+
+    if (!state.isNetworkAvailable && !hasAnyContent) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -92,13 +97,13 @@ fun OnlineScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Вся скачанная музыка, тексты, плейлисты и эквалайзер продолжают работать без интернета. Подключите сеть, чтобы загрузить новые треки.",
+                    "Вся скачанная музыка, тексты, плейлисты и эквалайзер продолжают работать без интернета. Подключите сеть, чтобы загрузить персональный каталог.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(16.dp))
-                Button(onClick = onRetryNetwork, shape = RoundedCornerShape(14.dp)) {
+                Button(onClick = onRefreshFeed, shape = RoundedCornerShape(14.dp)) {
                     Text("Проверить подключение")
                 }
             }
@@ -112,18 +117,46 @@ fun OnlineScreen(
             .padding(horizontal = 16.dp)
     ) {
         Spacer(Modifier.height(10.dp))
-        Text(
-            "Онлайн-каталог",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold
-        )
-        Text(
-            "Глобальные источники (Audius, Internet Archive) без цензуры РФ",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "Онлайн-каталог",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "Открытые источники Audius и Internet Archive · всё можно скачать в офлайн",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(onClick = onRefreshFeed) {
+                Icon(Icons.Default.Refresh, contentDescription = "Обновить каталог")
+            }
+        }
 
-        Spacer(Modifier.height(12.dp))
+        if (!state.isNetworkAvailable) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
+            ) {
+                Text(
+                    "Вы офлайн — показан сохранённый каталог",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -132,9 +165,16 @@ fun OnlineScreen(
             OutlinedTextField(
                 value = state.query,
                 onValueChange = onQueryChange,
-                placeholder = { Text("Название или исполнитель...") },
+                placeholder = { Text("Поиск трека или исполнителя...") },
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
+                trailingIcon = if (state.query.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { onQueryChange("") }) {
+                            Icon(Icons.Default.Close, contentDescription = "Очистить")
+                        }
+                    }
+                } else null,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { onSearch() }),
                 modifier = Modifier.weight(1f)
@@ -178,103 +218,56 @@ fun OnlineScreen(
 
         Spacer(Modifier.height(10.dp))
 
-        if (state.isSearching) {
-            Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+        when {
+            state.isSearching || (state.isLoadingFeed && state.feedSections.isEmpty()) -> {
+                Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                }
             }
-        } else {
-            LazyColumn(
-                contentPadding = PaddingValues(bottom = 140.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(state.results, key = { it.id }) { track ->
-                    val isSaved = track.id in downloadedIds
-                    val isDownloading = track.id in state.downloadingIds
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onStreamTrack(track) }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            ArtworkBox(
-                                artworkUri = track.artworkUri,
-                                title = track.title,
-                                size = 46.dp,
-                                cornerRadius = 12.dp
+            state.query.isNotBlank() -> {
+                LazyColumn(
+                    contentPadding = PaddingValues(bottom = 140.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    itemsIndexed(state.results, key = { _, t -> t.id }) { idx, track ->
+                        OnlineTrackCard(
+                            track = track,
+                            isSaved = track.id in downloadedIds,
+                            isDownloading = track.id in state.downloadingIds,
+                            onPlay = { onPlayQueue(state.results, idx) },
+                            onDownload = { onDownloadTrack(track) }
+                        )
+                    }
+                }
+            }
+            else -> {
+                LazyColumn(
+                    contentPadding = PaddingValues(bottom = 140.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    state.feedSections.forEach { section ->
+                        item(key = "hdr_${section.title}") {
+                            Column(modifier = Modifier.padding(top = 6.dp)) {
+                                Text(
+                                    section.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    section.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        itemsIndexed(section.tracks, key = { _, t -> "${section.title}_${t.id}" }) { idx, track ->
+                            OnlineTrackCard(
+                                track = track,
+                                isSaved = track.id in downloadedIds,
+                                isDownloading = track.id in state.downloadingIds,
+                                onPlay = { onPlayQueue(section.tracks, idx) },
+                                onDownload = { onDownloadTrack(track) }
                             )
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    track.title,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    "${track.displayArtist} · ${track.onlineSource ?: "Онлайн"}" +
-                                        if (track.durationMs > 0) " • ${formatDuration(track.durationMs)}" else "",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            when {
-                                isDownloading -> CircularProgressIndicator(
-                                    modifier = Modifier.size(26.dp),
-                                    strokeWidth = 2.dp
-                                )
-                                isSaved -> Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(MaterialTheme.colorScheme.primaryContainer)
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(
-                                            Icons.Default.Check,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            "Офлайн",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                }
-                                else -> Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(MaterialTheme.colorScheme.primary)
-                                        .clickable { onDownloadTrack(track) }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(
-                                            Icons.Default.Download,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            "Скачать",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = Color.White
-                                        )
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -321,5 +314,102 @@ fun OnlineScreen(
                 TextButton(onClick = { showUrlDialog = false }) { Text("Отмена") }
             }
         )
+    }
+}
+
+@Composable
+private fun OnlineTrackCard(
+    track: Track,
+    isSaved: Boolean,
+    isDownloading: Boolean,
+    onPlay: () -> Unit,
+    onDownload: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onPlay)
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ArtworkBox(
+                artworkUri = track.artworkUri,
+                title = track.title,
+                size = 46.dp,
+                cornerRadius = 12.dp
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    track.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    "${track.displayArtist} · ${track.onlineSource ?: "Онлайн"}" +
+                        if (track.durationMs > 0) " • ${formatDuration(track.durationMs)}" else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            when {
+                isDownloading -> CircularProgressIndicator(
+                    modifier = Modifier.size(26.dp),
+                    strokeWidth = 2.dp
+                )
+                isSaved -> Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.primaryContainer)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.Check,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "Офлайн",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                else -> Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.primary)
+                        .clickable(onClick = onDownload)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.Download,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "Скачать",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        }
     }
 }
